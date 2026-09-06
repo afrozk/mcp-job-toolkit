@@ -29,6 +29,8 @@ export interface Job {
   url: string;
   posted_at?: string;
   applications_count?: number | null;
+  /** Platform badges shown on the listing, e.g. "Be an early applicant", "Actively Hiring". */
+  badges?: string[];
   platform: Platform;
 }
 
@@ -38,6 +40,8 @@ export interface PlatformResult {
   total?: number;
   page: number;
   error?: string;
+  /** Non-fatal notes, e.g. a requested filter the platform silently ignores. */
+  warnings?: string[];
 }
 
 export interface SearchResponse {
