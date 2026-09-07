@@ -3,6 +3,14 @@ import { createHttpClient } from '../utils/http.js';
 import { makeJobId, truncate } from './base.js';
 
 // au.seek.com URL filter params
+// Seek serves 32 results per search page (probed 2026-09-07). Used to convert
+// the lexical-match count into "how many pages of this search are real".
+const SEEK_RESULTS_PER_PAGE = 32;
+
+// Seek applies this server-side regardless of what we ask for; params.radius is
+// never sent, so anything other than this value is silently dropped.
+const SEEK_DEFAULT_RADIUS_KM = 50;
+
 const WORK_TYPE_MAP: Record<EmploymentType, string> = {
   fulltime: '242',
   parttime: '243',
@@ -154,8 +162,30 @@ export async function seekSearch(params: JobSearchParams): Promise<PlatformResul
 
     const result = rootQuery[jobSearchKey] as {
       results?: { jobs?: SeekV7Job[]; pagination?: { resultCount?: number } };
+      metadata?: { sol?: { tags?: Record<string, string> } };
     };
     const rawJobs = result?.results?.jobs ?? [];
+
+    // Seek blends three retrieval channels into one ranked list and reports
+    // their union as pagination.resultCount:
+    //   mordor:count_ir  - lexical/keyword matches
+    //   mordor:count_vec - semantic near-neighbours
+    //   mordor:count_rst - remainder
+    // Probed 2026-09-07 for "integration developer" in Sydney: 75 + 142 + 25 = 242,
+    // exactly resultCount. Quoting the phrase drops count_vec to 0, which is what
+    // identifies vec as semantic recall rather than keyword matching.
+    //
+    // Two consequences the caller has to know about:
+    //  1. Only the first ~count_ir results are keyword matches. Past that, Seek is
+    //     serving the semantic neighbourhood - a search for "integration developer"
+    //     yields "Senior Industrial Designer" and "Head of IT" by page 4. That is
+    //     Seek working as designed, not a scrape failure.
+    //  2. count_vec is A/B-sized per request (see mordor__flights), so resultCount
+    //     for one identical query swung 242 -> 903 between two consecutive pages.
+    //     resultCount is therefore not a usable measure of pool size.
+    const solTags = result?.metadata?.sol?.tags ?? {};
+    const lexicalCount = Number(solTags['mordor:count_ir']);
+    const warnings: string[] = [];
 
     const perPage = Math.min(params.per_page ?? 10, 25);
     const jobs: Job[] = [];
@@ -206,8 +236,40 @@ export async function seekSearch(params: JobSearchParams): Promise<PlatformResul
     // HTML for "totalCount" picked up whichever facet appeared first and gave
     // inconsistent numbers across identical searches (268 vs 176 vs 167).
     const total = result?.results?.pagination?.resultCount;
+    const keywordMatches = Number.isFinite(lexicalCount) ? lexicalCount : undefined;
 
-    return { platform: 'seek', jobs, total, page };
+    if (keywordMatches != null) {
+      const lastUsefulPage = Math.max(1, Math.ceil(keywordMatches / SEEK_RESULTS_PER_PAGE));
+      if (page > lastUsefulPage) {
+        warnings.push(
+          `Seek: page ${page} is past the keyword-match pool (${keywordMatches} lexical matches, ` +
+            `~${lastUsefulPage} page${lastUsefulPage === 1 ? '' : 's'}). Results here are semantic ` +
+            `near-misses, not keyword matches - widen the keyword instead of paging deeper.`,
+        );
+      }
+      if (total != null && total > keywordMatches * 2) {
+        warnings.push(
+          `Seek: total (${total}) is a blended lexical+semantic pool and is A/B-sized per request; ` +
+            `only ${keywordMatches} results actually match the keyword. Do not treat total as pool size.`,
+        );
+      }
+    }
+
+    if (params.radius != null && params.radius !== SEEK_DEFAULT_RADIUS_KM) {
+      warnings.push(
+        `Seek: radius is not sent - Seek always applies its own distanceKms:${SEEK_DEFAULT_RADIUS_KM}. ` +
+          `The requested radius of ${params.radius}km was ignored.`,
+      );
+    }
+
+    return {
+      platform: 'seek',
+      jobs,
+      total,
+      keyword_matches: keywordMatches,
+      page,
+      warnings: warnings.length ? warnings : undefined,
+    };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     return { platform: 'seek', jobs: [], page, error: `Seek: ${msg}` };
